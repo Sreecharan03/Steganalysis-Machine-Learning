@@ -1,0 +1,286 @@
+"""
+features.py
+Feature extraction for image steganalysis (base-paper aligned).
+
+Combined feature vector = [Noise residual stats + GLCM texture + DCT frequency stats]
+
+- Noise residual: median denoise -> residual = img - denoised -> stats + histogram
+- GLCM: custom implementation (no dependency on scikit-image), multiple angles averaged
+- DCT: 2D DCT (requires scipy); band statistics + global stats
+
+Works with preprocess.py output (float32 grayscale 256x256 normalized).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Any, List, Tuple, Union
+from pathlib import Path
+import numpy as np
+
+from src.preprocess import PreprocessConfig, preprocess_path
+
+# SciPy used for median filter + DCT (install if missing)
+try:
+    from scipy.ndimage import median_filter
+    from scipy.fftpack import dct
+except Exception as e:
+    raise ImportError(
+        "scipy is required for features.py (median_filter + DCT). "
+        "Install: pip install scipy"
+    ) from e
+
+
+@dataclass(frozen=True)
+class FeatureConfig:
+    # Residual
+    residual_median_ksize: int = 3
+    residual_hist_bins: int = 16
+    residual_hist_range: Tuple[float, float] = (-0.25, 0.25)  # residual clipping range
+
+    # GLCM
+    glcm_levels: int = 32
+    glcm_distance: int = 1
+    glcm_angles: Tuple[Tuple[int, int], ...] = (
+        (0, 1),    # right
+        (-1, 1),   # up-right
+        (-1, 0),   # up
+        (-1, -1),  # up-left
+    )
+
+    # DCT bands (top-left is low frequency)
+    dct_low: int = 8
+    dct_mid: int = 32
+    dct_high: int = 96  # use 32..96 as "high-ish" band (stable + not too extreme)
+
+
+def _safe_stats(x: np.ndarray, eps: float = 1e-8) -> Dict[str, float]:
+    x = x.astype(np.float32, copy=False)
+    mu = float(x.mean())
+    std = float(x.std())
+    var = float(x.var())
+    if std < eps:
+        skew = 0.0
+        kurt = -3.0
+    else:
+        z = (x - mu) / (std + eps)
+        skew = float((z ** 3).mean())
+        kurt = float((z ** 4).mean() - 3.0)
+    energy = float((x * x).mean())
+    abs_mean = float(np.abs(x).mean())
+    return {"mean": mu, "std": std, "var": var, "skew": skew, "kurt": kurt, "energy": energy, "abs_mean": abs_mean}
+
+
+def _entropy_from_hist(hist: np.ndarray, eps: float = 1e-12) -> float:
+    p = hist.astype(np.float64, copy=False)
+    p = p / (p.sum() + eps)
+    return float(-(p * np.log2(p + eps)).sum())
+
+
+def noise_residual_features(img01: np.ndarray, cfg: FeatureConfig) -> Tuple[np.ndarray, List[str]]:
+    """
+    img01: float32 [0,1], shape (H,W)
+    """
+    # Median filter on float domain
+    den = median_filter(img01, size=cfg.residual_median_ksize)
+    res = img01 - den
+
+    stats = _safe_stats(res)
+
+    # Histogram features (clip range for stability)
+    lo, hi = cfg.residual_hist_range
+    res_clip = np.clip(res, lo, hi)
+    hist, bin_edges = np.histogram(res_clip, bins=cfg.residual_hist_bins, range=(lo, hi), density=True)
+
+    ent = _entropy_from_hist(hist)
+
+    feats = [
+        stats["mean"], stats["std"], stats["var"], stats["skew"], stats["kurt"],
+        stats["energy"], stats["abs_mean"], ent
+    ]
+    names = [
+        "res_mean", "res_std", "res_var", "res_skew", "res_kurt",
+        "res_energy", "res_abs_mean", "res_entropy"
+    ]
+
+    # add histogram bins
+    for i in range(cfg.residual_hist_bins):
+        feats.append(float(hist[i]))
+        names.append(f"res_hist_{i:02d}")
+
+    return np.array(feats, dtype=np.float32), names
+
+
+def _glcm_matrix(q: np.ndarray, levels: int, dr: int, dc: int) -> np.ndarray:
+    """
+    Vectorized GLCM for given offset (dr, dc).
+    q: quantized image (H,W) values in [0..levels-1]
+    returns: (levels, levels) co-occurrence matrix (symmetric)
+    """
+    H, W = q.shape
+
+    if dr >= 0:
+        r0 = slice(0, H - dr)
+        r1 = slice(dr, H)
+    else:
+        r0 = slice(-dr, H)
+        r1 = slice(0, H + dr)
+
+    if dc >= 0:
+        c0 = slice(0, W - dc)
+        c1 = slice(dc, W)
+    else:
+        c0 = slice(-dc, W)
+        c1 = slice(0, W + dc)
+
+    a = q[r0, c0].ravel()
+    b = q[r1, c1].ravel()
+
+    idx = a.astype(np.int32) * levels + b.astype(np.int32)
+    mat = np.bincount(idx, minlength=levels * levels).reshape(levels, levels).astype(np.float64)
+
+    # symmetric
+    mat = mat + mat.T
+    return mat
+
+
+def _glcm_props(P: np.ndarray, eps: float = 1e-12) -> Dict[str, float]:
+    """
+    P: normalized GLCM (levels, levels), sum=1
+    returns: contrast, homogeneity, energy, correlation
+    """
+    levels = P.shape[0]
+    i = np.arange(levels).reshape(-1, 1)
+    j = np.arange(levels).reshape(1, -1)
+
+    # contrast
+    contrast = float(((i - j) ** 2 * P).sum())
+
+    # homogeneity
+    homogeneity = float((P / (1.0 + np.abs(i - j))).sum())
+
+    # energy
+    energy = float((P * P).sum())
+
+    # correlation
+    Pi = P.sum(axis=1, keepdims=True)
+    Pj = P.sum(axis=0, keepdims=True)
+    mui = float((i * Pi).sum())
+    muj = float((j * Pj).sum())
+
+    si = float(np.sqrt(((i - mui) ** 2 * Pi).sum()))
+    sj = float(np.sqrt(((j - muj) ** 2 * Pj).sum()))
+    denom = (si * sj) + eps
+
+    corr = float((((i - mui) * (j - muj) * P).sum()) / denom)
+
+    return {"contrast": contrast, "homogeneity": homogeneity, "energy": energy, "correlation": corr}
+
+
+def glcm_features(img01: np.ndarray, cfg: FeatureConfig) -> Tuple[np.ndarray, List[str]]:
+    """
+    Quantize image -> build GLCM for multiple angles -> compute props
+    Return mean + std across angles (adds BTech-level richness).
+    """
+    # Quantize to levels
+    img_u8 = (img01 * 255.0).clip(0, 255).astype(np.uint8)
+    L = cfg.glcm_levels
+    q = (img_u8.astype(np.float32) * (L - 1) / 255.0).round().astype(np.uint8)
+
+    props_list = []
+    for (dr, dc) in cfg.glcm_angles:
+        mat = _glcm_matrix(q, L, dr * cfg.glcm_distance, dc * cfg.glcm_distance)
+        P = mat / (mat.sum() + 1e-12)
+        props_list.append(_glcm_props(P))
+
+    # aggregate
+    keys = ["contrast", "correlation", "energy", "homogeneity"]
+    feats = []
+    names = []
+
+    for k in keys:
+        vals = np.array([p[k] for p in props_list], dtype=np.float64)
+        feats.append(float(vals.mean()))
+        feats.append(float(vals.std()))
+        names.append(f"glcm_{k}_mean")
+        names.append(f"glcm_{k}_std")
+
+    return np.array(feats, dtype=np.float32), names
+
+
+def _dct2(x: np.ndarray) -> np.ndarray:
+    # 2D DCT-II with orthonormal normalization
+    return dct(dct(x, axis=0, norm="ortho"), axis=1, norm="ortho")
+
+
+def dct_features(img01: np.ndarray, cfg: FeatureConfig) -> Tuple[np.ndarray, List[str]]:
+    """
+    DCT coefficient statistics from bands + global stats.
+    """
+    C = _dct2(img01.astype(np.float32, copy=False))
+    A = np.abs(C)
+
+    # bands (top-left squares)
+    lo = cfg.dct_low
+    mid = cfg.dct_mid
+    hi = cfg.dct_high
+
+    low_band = A[:lo, :lo]
+    mid_band = A[lo:mid, lo:mid]
+    high_band = A[mid:hi, mid:hi]
+
+    def band_stats(b: np.ndarray, name: str):
+        s = _safe_stats(b)
+        p90 = float(np.percentile(b, 90))
+        return (
+            [s["mean"], s["std"], s["energy"], p90],
+            [f"dct_{name}_mean", f"dct_{name}_std", f"dct_{name}_energy", f"dct_{name}_p90"]
+        )
+
+    feats = []
+    names = []
+
+    for band, nm in [(low_band, "low"), (mid_band, "mid"), (high_band, "high")]:
+        f, n = band_stats(band, nm)
+        feats.extend(f)
+        names.extend(n)
+
+    # global stats excluding DC (0,0) to avoid domination
+    A2 = A.copy()
+    A2[0, 0] = 0.0
+    g = _safe_stats(A2)
+    feats.extend([g["mean"], g["std"], g["energy"], g["abs_mean"]])
+    names.extend(["dct_global_mean", "dct_global_std", "dct_global_energy", "dct_global_abs_mean"])
+
+    return np.array(feats, dtype=np.float32), names
+
+
+def extract_features_from_path(
+    image_path: Union[str, Path],
+    pp_cfg: PreprocessConfig = PreprocessConfig(
+        target_size=(256, 256),
+        grayscale=True,
+        resize_mode="pad_noscale",
+        normalize="0_1"
+    ),
+    feat_cfg: FeatureConfig = FeatureConfig()
+) -> Tuple[np.ndarray, List[str], Dict[str, Any]]:
+    """
+    Single-image feature extractor (user-friendly input).
+    Returns: (feature_vector, feature_names, meta)
+    """
+    out = preprocess_path(image_path, cfg=pp_cfg, compute_hash=False)
+    x = out["x"]  # float32 256x256 in [0,1]
+
+    # Ensure 2D grayscale
+    if x.ndim != 2:
+        raise ValueError(f"Expected grayscale 2D array, got shape={x.shape}")
+
+    f1, n1 = noise_residual_features(x, feat_cfg)
+    f2, n2 = glcm_features(x, feat_cfg)
+    f3, n3 = dct_features(x, feat_cfg)
+
+    feats = np.concatenate([f1, f2, f3], axis=0)
+    names = n1 + n2 + n3
+
+    return feats, names, out["meta"]

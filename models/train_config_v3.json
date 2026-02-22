@@ -1,0 +1,11 @@
+{
+  "features_file": "/teamspace/studios/this_studio/steganalysis_project/data/features_v3.csv",
+  "n_samples": 4000,
+  "n_features": 241,
+  "pca_variance": 0.95,
+  "pca_components": 18,
+  "svm_kernel": "rbf",
+  "svm_C": 10.0,
+  "svm_gamma": "scale",
+  "random_state": 42
+}

@@ -1,0 +1,8 @@
+{
+  "method": "LSB replacement",
+  "payload_rate_bpc": 0.4,
+  "seed": 42,
+  "covers": 2000,
+  "timestamp": 1769831487,
+  "notes": "payload distributed randomly across all pixel-channels"
+}

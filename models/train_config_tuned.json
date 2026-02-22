@@ -1,0 +1,31 @@
+{
+  "features_file": "/teamspace/studios/this_studio/steganalysis_project/data/features_v3.csv",
+  "split": {
+    "test_size": 0.2,
+    "random_state": 42,
+    "stratify": true
+  },
+  "optimized_for": "balanced_accuracy_cv5",
+  "best_params": {
+    "svm__gamma": 0.00035938136638046257,
+    "svm__class_weight": "balanced",
+    "svm__C": 1000.0,
+    "pca__n_components": 0.99
+  },
+  "test_metrics": {
+    "accuracy": 0.83375,
+    "precision": 0.8054919908466819,
+    "recall": 0.88,
+    "f1": 0.8410991636798089,
+    "confusion_matrix": [
+      [
+        315,
+        85
+      ],
+      [
+        48,
+        352
+      ]
+    ]
+  }
+}
